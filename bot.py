@@ -1,4 +1,5 @@
 import os
+import json
 import sqlite3
 import logging
 import asyncio
@@ -15,10 +16,32 @@ from telegram.request import HTTPXRequest
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "stats.db")
-URL_RE = re.compile(r'https?://\S+|www\.\S+')
-DAYS = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
-TARGET_CHAT_ID = None
+BASE_DIR = os.path.dirname(__file__)
+DB_PATH  = os.path.join(BASE_DIR, "stats.db")
+CFG_PATH = os.path.join(BASE_DIR, "config.json")
+URL_RE   = re.compile(r'https?://\S+|www\.\S+')
+DAYS     = ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"]
+
+# ─── Config (сохраняется на диск) ─────────────────────────────────────────────
+
+def load_config():
+    if os.path.exists(CFG_PATH):
+        with open(CFG_PATH) as f:
+            return json.load(f)
+    return {"chat_ids": []}
+
+def save_config(cfg):
+    with open(CFG_PATH, "w") as f:
+        json.dump(cfg, f)
+
+def get_chat_ids():
+    return load_config().get("chat_ids", [])
+
+def add_chat_id(chat_id):
+    cfg = load_config()
+    if chat_id not in cfg["chat_ids"]:
+        cfg["chat_ids"].append(chat_id)
+        save_config(cfg)
 
 # ─── Database ──────────────────────────────────────────────────────────────────
 
@@ -46,24 +69,16 @@ def init_db():
     conn.close()
 
 def db_query(sql, params=()):
-    """Выполнить SELECT и вернуть все строки."""
     conn = sqlite3.connect(DB_PATH)
     rows = conn.execute(sql, params).fetchall()
     conn.close()
     return rows
 
 def db_one(sql, params=()):
-    """Выполнить SELECT и вернуть одно значение."""
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute(sql, params).fetchone()
     conn.close()
     return row[0] if row else None
-
-def db_write(sql, params=()):
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(sql, params)
-    conn.commit()
-    conn.close()
 
 def record_message(update: Update):
     msg  = update.effective_message
@@ -92,6 +107,8 @@ def record_message(update: Update):
           now.isoformat(), now.strftime("%Y-%m-%d")))
     conn.commit()
     conn.close()
+    # Автоматически запоминаем чат
+    add_chat_id(chat_id)
 
 # ─── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -104,11 +121,9 @@ def bar(value, max_val, width=12):
     return "█" * filled + "░" * (width - filled)
 
 def get_target_chat():
-    global TARGET_CHAT_ID
-    if TARGET_CHAT_ID:
-        return TARGET_CHAT_ID
-    row = db_query("SELECT DISTINCT chat_id FROM messages LIMIT 1")
-    return row[0][0] if row else None
+    """Возвращает первый сохранённый chat_id."""
+    ids = get_chat_ids()
+    return ids[0] if ids else None
 
 def only_private(func):
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -117,7 +132,7 @@ def only_private(func):
         return await func(update, ctx)
     return wrapper
 
-def now_str(): return datetime.utcnow().strftime("%Y-%m-%d")
+def now_str():   return datetime.utcnow().strftime("%Y-%m-%d")
 def days_ago(n): return (datetime.utcnow() - timedelta(days=n)).strftime("%Y-%m-%d")
 
 # ─── Команды ───────────────────────────────────────────────────────────────────
@@ -127,32 +142,19 @@ async def cmd_chatid(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Эту команду нужно написать *в группе*.", parse_mode=ParseMode.MARKDOWN)
         return
     cid = update.effective_chat.id
+    add_chat_id(cid)  # сразу сохраняем
     await update.message.reply_text(
-        f"🆔 ID этого чата: `{cid}`\n\nНапиши мне в личку:\n`/setchat {cid}`",
+        f"✅ Чат сохранён!\n🆔 ID: `{cid}`\n\nТеперь пиши статистику боту в личку.",
         parse_mode=ParseMode.MARKDOWN
     )
 
-async def cmd_setchat(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat.type != "private":
-        return
-    global TARGET_CHAT_ID
-    if not ctx.args:
-        await update.message.reply_text("Использование: `/setchat -1001234567890`", parse_mode=ParseMode.MARKDOWN)
-        return
-    try:
-        TARGET_CHAT_ID = int(ctx.args[0])
-        await update.message.reply_text(f"✅ Готово! Группа привязана.\n\nПопробуй /stats", parse_mode=ParseMode.MARKDOWN)
-    except ValueError:
-        await update.message.reply_text("❌ Неверный формат.", parse_mode=ParseMode.MARKDOWN)
-
 @only_private
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    chats = get_chat_ids()
+    chat_info = f"✅ Привязан чат: `{chats[0]}`" if chats else "⚠️ Чат ещё не привязан — напиши /chatid в своей группе"
     await update.message.reply_text(
         "👋 *Привет! Я бот-статистика.*\n\n"
-        "📋 *Как начать:*\n"
-        "1. Добавь меня в свою группу\n"
-        "2. Напиши в группе `/chatid`\n"
-        "3. Отправь сюда `/setchat ID`\n\n"
+        f"{chat_info}\n\n"
         "📊 *Команды:*\n"
         "/stats — общая статистика\n"
         "/top — топ активных\n"
@@ -167,9 +169,8 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = get_target_chat()
     if not chat_id:
-        await update.message.reply_text("⚠️ Сначала выполни /setchat")
+        await update.message.reply_text("⚠️ Напиши /chatid в своей группе — бот запомнит её автоматически.")
         return
-
     total_msgs  = db_one("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)) or 0
     total_users = db_one("SELECT COUNT(*) FROM users WHERE chat_id=?", (chat_id,)) or 0
     today_cnt   = db_one("SELECT COUNT(*) FROM messages WHERE chat_id=? AND date>=?", (chat_id, now_str())) or 0
@@ -179,7 +180,6 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     month_users = db_one("SELECT COUNT(DISTINCT user_id) FROM messages WHERE chat_id=? AND date>=?", (chat_id, days_ago(30))) or 0
     avg_len     = db_one("SELECT AVG(msg_length) FROM messages WHERE chat_id=?", (chat_id,)) or 0
     avg_words   = db_one("SELECT AVG(word_count) FROM messages WHERE chat_id=?", (chat_id,)) or 0
-
     await update.message.reply_text(
         f"📊 *Статистика чата*\n\n"
         f"👥 Всего участников: *{total_users}*\n"
@@ -195,19 +195,17 @@ async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_top(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = get_target_chat()
     if not chat_id:
-        await update.message.reply_text("⚠️ Сначала выполни /setchat")
+        await update.message.reply_text("⚠️ Напиши /chatid в своей группе.")
         return
     arg = ctx.args[0] if ctx.args else "7"
     if arg == "all":   since, label = "2000-01-01", "всё время"
     elif arg == "30":  since, label = days_ago(30), "30 дней"
     else:              since, label = days_ago(7),  "7 дней"
-
     rows = db_query("""
         SELECT user_id, username, first_name, COUNT(*) as cnt
         FROM messages WHERE chat_id=? AND date>=?
         GROUP BY user_id ORDER BY cnt DESC LIMIT 10
     """, (chat_id, since))
-
     if not rows:
         await update.message.reply_text("Нет данных за выбранный период.")
         return
@@ -223,9 +221,8 @@ async def cmd_me(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = get_target_chat()
     user_id = update.effective_user.id
     if not chat_id:
-        await update.message.reply_text("⚠️ Сначала выполни /setchat")
+        await update.message.reply_text("⚠️ Напиши /chatid в своей группе.")
         return
-
     total    = db_one("SELECT COUNT(*) FROM messages WHERE chat_id=? AND user_id=?", (chat_id, user_id)) or 0
     week_cnt = db_one("SELECT COUNT(*) FROM messages WHERE chat_id=? AND user_id=? AND date>=?", (chat_id, user_id, days_ago(7))) or 0
     rank     = db_one("""
@@ -239,7 +236,6 @@ async def cmd_me(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     fh       = db_query("SELECT hour FROM messages WHERE chat_id=? AND user_id=? GROUP BY hour ORDER BY COUNT(*) DESC LIMIT 1", (chat_id, user_id))
     fd       = db_query("SELECT weekday FROM messages WHERE chat_id=? AND user_id=? GROUP BY weekday ORDER BY COUNT(*) DESC LIMIT 1", (chat_id, user_id))
     join     = db_one("SELECT join_date FROM users WHERE chat_id=? AND user_id=?", (chat_id, user_id))
-
     uname = update.effective_user.username or ""
     fname = update.effective_user.first_name or ""
     await update.message.reply_text(
@@ -259,7 +255,7 @@ async def cmd_me(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = get_target_chat()
     if not chat_id:
-        await update.message.reply_text("⚠️ Сначала выполни /setchat")
+        await update.message.reply_text("⚠️ Напиши /chatid в своей группе.")
         return
     hour_map = {h: c for h, c in db_query("SELECT hour, COUNT(*) FROM messages WHERE chat_id=? GROUP BY hour", (chat_id,))}
     day_map  = {d: c for d, c in db_query("SELECT weekday, COUNT(*) FROM messages WHERE chat_id=? GROUP BY weekday", (chat_id,))}
@@ -267,19 +263,17 @@ async def cmd_activity(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     max_d = max(day_map.values(),  default=1)
     lines = ["⏰ *Активность по часам (UTC):*\n"]
     for h in range(24):
-        cnt = hour_map.get(h, 0)
-        lines.append(f"`{h:02d}` {bar(cnt, max_h, 10)} {cnt}")
+        lines.append(f"`{h:02d}` {bar(hour_map.get(h,0), max_h, 10)} {hour_map.get(h,0)}")
     lines.append("\n📅 *Активность по дням:*\n")
     for d in range(7):
-        cnt = day_map.get(d, 0)
-        lines.append(f"`{DAYS[d]}` {bar(cnt, max_d, 14)} {cnt}")
+        lines.append(f"`{DAYS[d]}` {bar(day_map.get(d,0), max_d, 14)} {day_map.get(d,0)}")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
 @only_private
 async def cmd_content(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = get_target_chat()
     if not chat_id:
-        await update.message.reply_text("⚠️ Сначала выполни /setchat")
+        await update.message.reply_text("⚠️ Напиши /chatid в своей группе.")
         return
     total   = db_one("SELECT COUNT(*) FROM messages WHERE chat_id=?", (chat_id,)) or 1
     media   = db_one("SELECT COUNT(*) FROM messages WHERE chat_id=? AND has_media=1", (chat_id,)) or 0
@@ -300,7 +294,7 @@ async def cmd_content(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 async def cmd_growth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat_id = get_target_chat()
     if not chat_id:
-        await update.message.reply_text("⚠️ Сначала выполни /setchat")
+        await update.message.reply_text("⚠️ Напиши /chatid в своей группе.")
         return
     rows = db_query("""
         SELECT date, COUNT(DISTINCT user_id) FROM messages
@@ -315,7 +309,7 @@ async def cmd_growth(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         lines.append(f"`{date[5:]}` {bar(cnt, max_u, 14)} {cnt}")
     await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
 
-# ─── Сборщик сообщений ─────────────────────────────────────────────────────────
+# ─── Сборщик сообщений из группы ──────────────────────────────────────────────
 
 async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
@@ -323,7 +317,7 @@ async def on_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.is_bot:
         return
     try:
-        record_message(update)
+        record_message(update)  # внутри автоматически сохраняет chat_id
     except Exception as e:
         logger.error(f"DB error: {e}")
 
@@ -343,7 +337,6 @@ async def main():
     app.add_handler(CommandHandler("content",  cmd_content))
     app.add_handler(CommandHandler("growth",   cmd_growth))
     app.add_handler(CommandHandler("chatid",   cmd_chatid))
-    app.add_handler(CommandHandler("setchat",  cmd_setchat))
     app.add_handler(MessageHandler(
         filters.ChatType.GROUPS & (filters.TEXT | filters.PHOTO | filters.VIDEO |
          filters.Document.ALL | filters.AUDIO | filters.Sticker.ALL | filters.VOICE),
